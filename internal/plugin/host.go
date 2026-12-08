@@ -1341,7 +1341,6 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"listMillis":    pluginListWait.Milliseconds(),
 		"lineMax":       h.lineLimit(),
 		"heavy": map[string]any{
-			"mb":          heavyBound(),
 			"afterMillis": heavyAfter.Milliseconds(),
 			"everyMillis": heavyEvery.Milliseconds(),
 		},
@@ -1420,15 +1419,15 @@ var (
 )
 
 // heavyMB is how much memory a host may hold before it is replaced:
-// past it, and still past it after a full collection, the host says so
-// ("heavy") and a new host takes the calls made from then on while the
-// old one finishes its own (recycle). A plugin that holds on to what
-// its requests leave behind grows the shared host until the system ends
-// it: 783 MiB after 2h25m on a small Linux server, where the kernel's
-// OOM killer took it, with four plugins and their requests going through
-// it. Measured with every plugin of that report loaded and 3000 600KB
-// requests, 4 at a time, a host holds 84 to 236 MiB, so the bound leaves
-// room for that twice over. The host checks every heavyEvery, once it
+// past it, and still past it after a full collection, the host is replaced
+// and a new host takes the calls made from then on while the old one
+// finishes its own (recycle). A plugin that holds on to what its requests
+// leave behind grows the shared host until the system ends it: 783 MiB
+// after 2h25m on a small Linux server, where the kernel's OOM killer took
+// it, with four plugins and their requests going through it. Measured
+// with every plugin of that report loaded and 3000 600KB requests, 4 at a
+// time, a host holds 84 to 236 MiB, so the bound leaves room for that
+// twice over. The host says every heavyEvery how much it holds, once it
 // has been up heavyAfter; tests shorten all three.
 var (
 	heavyMB    = 512
@@ -1436,26 +1435,106 @@ var (
 	heavyEvery = time.Minute
 )
 
-// heavyBound is the host's memory bound, in MiB: heavyMB, or half of what
-// magpie's processes may use when that is less (a container's limit,
-// proc.MemLimit), heavyFloorMB at least. heavyMB alone is the whole of a
-// 512 MiB container, so a host growing in one was ended by the kernel's
-// OOM killer, magpie with it, before it was ever replaced (precis1onz on
-// X). Half leaves the other half to magpie and the Claude Code it runs.
+// heavyBound is the room the memory group magpie's processes share can
+// still afford the host, in MiB: the group's limit (proc.MemLimit) less
+// what the group holds now (proc.MemUsage) and a reserve for magpie
+// itself and the Claude Code it runs, heavyMB at most, heavyFloorMB at
+// least. 0 when the group is over its limit: the host holds part of what
+// is over, and magpie gives it back before the kernel's OOM killer picks
+// a process.
+//
+// The bound was half of what magpie's processes may use, which the host
+// compared with its own memory: in a 640 MiB container the host's share
+// was 320 MiB, and a host holding 234 MiB was under it while magpie
+// itself held 416 MiB — the group over its limit, and the kernel's OOM
+// killer took the bigger of the two, magpie, and the service with it. A
+// bound read from the group and compared against the group is the same
+// measure on both sides.
 func heavyBound() int {
 	limit, _ := heavyMemLimit()
 	if limit <= 0 {
 		return heavyMB
 	}
-	return min(heavyMB, max(int(limit>>21), heavyFloorMB))
+	// the room is what is left of the group's limit: what the group holds
+	// now, the host's own memory in it, and a reserve. A group whose use
+	// is not known is taken to hold half its limit.
+	room := int(limit>>21) - heavyReserveMB
+	if used, ok := heavyMemUsage(); ok {
+		room = int(limit>>20) - int((used-heavyHeld.Load())>>20) - heavyReserveMB
+	}
+	if room < 0 {
+		return 0
+	}
+	return min(heavyMB, max(room, heavyFloorMB))
 }
 
 // heavyFloorMB is the least heavyBound gives: a host with a few plugins
 // holds ~60 MiB before its first request.
 const heavyFloorMB = 128
 
+// heavyReserveMB is what heavyBound keeps for magpie itself and the Claude
+// Code it runs: magpie's own memory is in the group's, and it grows.
+const heavyReserveMB = 128
+
+// heavyHeld is how much the host held when it last said so, in bytes; 0
+// when it has not said. heavyBound reads it.
+var heavyHeld atomic.Int64
+
 // heavyMemLimit is what heavyBound reads the limit from; a var for tests.
 var heavyMemLimit = proc.MemLimit
+
+// heavyMemUsage is what heavyBound reads the group's use from; a var for
+// tests.
+var heavyMemUsage = proc.MemUsage
+
+// tooHeavy says whether the host holds more than the group can afford it:
+// past the room, and past the floor when the room is nothing, so a host
+// that holds little is not replaced for nothing in a group that is over
+// its limit.
+func tooHeavy(held int64, room int) bool {
+	if held <= int64(room)<<20 {
+		return false
+	}
+	return room != 0 || held > int64(heavyFloorMB)<<20
+}
+
+// checkMemory is what the host's own report of its memory leads to: the
+// host is replaced when it holds more than the group can afford it, once
+// a collection has run, so garbage not yet collected doesn't count.
+func (h *host) checkMemory(reported int) {
+	if !heavyChecking.CompareAndSwap(false, true) {
+		return // one check at a time: the host says every heavyEvery
+	}
+	defer heavyChecking.Store(false)
+	held := int64(reported) << 20
+	heavyHeld.Store(held)
+	room := heavyBound()
+	if !tooHeavy(held, room) {
+		return
+	}
+	// the host collects and says again what it holds
+	ctx, cancel := context.WithTimeout(context.Background(), heavyCollectWait)
+	defer cancel()
+	var out struct {
+		RSS int `json:"rss"`
+	}
+	if err := h.call(ctx, "collect", nil, &out); err != nil {
+		return
+	}
+	held = int64(out.RSS) << 20
+	heavyHeld.Store(held)
+	if !tooHeavy(held, heavyBound()) {
+		return
+	}
+	log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", out.RSS)
+	go h.recycle()
+}
+
+// heavyCollectWait is how long the host may take to answer a collection.
+var heavyCollectWait = 30 * time.Second
+
+// heavyChecking keeps one memory check at a time.
+var heavyChecking atomic.Bool
 
 // recycle replaces h, when it is still the host calls go to, as a plugin
 // update does (Restart): the calls h is answering finish on it, and the
@@ -1621,9 +1700,8 @@ func (h *host) dispatch(m message) {
 			log.Printf("plugin: %s %s", m.Title, m.Message)
 		case "log":
 			log.Printf("plugin [%s]: %s", m.Level, m.Message)
-		case "heavy":
-			log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", m.Count)
-			go h.recycle()
+		case "memory":
+			go h.checkMemory(m.Count)
 		}
 		return
 	}

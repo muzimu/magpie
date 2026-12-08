@@ -396,24 +396,18 @@ let config = { provider: {} } // what the plugins' config hooks made of it
 let loadWait = 20 * 1000
 let listWait = 20 * 1000
 
-// watchHeavy says once when this host holds more than heavy.mb MiB, a
-// full collection run first so garbage not yet collected doesn't count:
-// magpie then starts a new host for the calls to come and stops this one
-// once its own are answered (host.go's heavyBound and recycle). It checks
-// every heavy.everyMillis, from heavy.afterMillis after the host started.
-function watchHeavy(heavy) {
-  const mb = Number(heavy?.mb)
-  if (!(mb > 0)) return
+// watchMemory says how much this host holds, every heavy.everyMillis, from
+// heavy.afterMillis after the host started. magpie decides what the group
+// it shares can afford: the host's own memory is not all the group holds,
+// and a group over its limit is ended by the kernel on whichever of its
+// processes is the biggest, magpie included (host.go's heavyBound and
+// checkMemory).
+function watchMemory(heavy) {
   const every = Math.max(Number(heavy.everyMillis) || 60_000, 10)
   const after = Math.max(Number(heavy.afterMillis) || 0, 0)
-  const rss = () => process.memoryUsage().rss / 1048576
   const timer = setInterval(() => {
-    if (process.uptime() * 1000 < after || rss() <= mb) return
-    Bun.gc(true)
-    const held = rss()
-    if (held <= mb) return
-    clearInterval(timer)
-    send({ event: "heavy", count: Math.round(held) })
+    if (process.uptime() * 1000 < after) return
+    send({ event: "memory", count: Math.round(process.memoryUsage().rss / 1048576) })
   }, every)
   timer.unref?.()
 }
@@ -4309,10 +4303,17 @@ const handlers = {
     if (Number.isSafeInteger(p.lineMax) && p.lineMax > 0) wireLineMax = p.lineMax
     await loadPlugins(p.plugins ?? [])
     // from here on, when magpie holds this host as the one calls go to
-    watchHeavy(p.heavy)
+    watchMemory(p.heavy)
     return { plugins: loaded.map(withProviders) }
   },
   providers: (p, signal) => providers(p ?? {}, signal),
+  // collect runs a full collection and says what this host holds after it,
+  // so garbage not yet collected doesn't count against it (host.go's
+  // checkMemory).
+  collect() {
+    Bun.gc(true)
+    return { rss: Math.round(process.memoryUsage().rss / 1048576) }
+  },
   prompt: async (p) => ({ prompt: await nextPrompt(p.provider, p.method, p.inputs ?? {}) }),
   validate: (p) => ({ error: validate(p.provider, p.method, p.key, p.value) }),
   authorize,

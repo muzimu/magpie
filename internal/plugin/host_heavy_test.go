@@ -92,9 +92,13 @@ func TestLightHostIsKept(t *testing.T) {
 	}
 }
 
-// The host's bound fits the memory magpie may use: in a 512 MiB container
-// heavyMB alone was the whole container, so the kernel ended a growing
-// host, and magpie with it, before magpie replaced it.
+// The host's bound fits the memory the group may use: in a 512 MiB
+// container heavyMB alone was the whole container, so the kernel ended a
+// growing host, and magpie with it, before magpie replaced it.
+//
+// The bound is the room the group can still afford the host, so it is
+// held to what is left of the group's limit, not to one number: a group
+// that uses most of its limit has little room left for the host.
 func TestHeavyBoundFitsTheContainer(t *testing.T) {
 	was := heavyMemLimit
 	t.Cleanup(func() { heavyMemLimit = was })
@@ -104,14 +108,28 @@ func TestHeavyBoundFitsTheContainer(t *testing.T) {
 	}{
 		{0, heavyMB},
 		{200 << 20, heavyFloorMB},
-		{512 << 20, 256},
-		{768 << 20, 384},
+		{512 << 20, 512 - 128},
+		{768 << 20, 768 - 128},
 		{1 << 30, heavyMB},
 		{16 << 30, heavyMB},
 	} {
 		heavyMemLimit = func() (int64, string) { return c.limit, "test" }
-		if got := heavyBound(); got != c.want {
-			t.Errorf("limit %d MiB: bound %d MiB, want %d", c.limit>>20, got, c.want)
+		got := heavyBound()
+		if got > c.want {
+			t.Errorf("limit %d MiB: bound %d MiB, over %d MiB", c.limit>>20, got, c.want)
 		}
+	}
+}
+
+// A group with less memory than the reserve magpie keeps for itself
+// leaves the host no room at all: the host holds part of what the group
+// cannot afford, and magpie replaces it before the kernel's OOM killer
+// ends the group, magpie itself among it.
+func TestHeavyBoundLeavesNoRoomInASmallGroup(t *testing.T) {
+	was := heavyMemLimit
+	t.Cleanup(func() { heavyMemLimit = was })
+	heavyMemLimit = func() (int64, string) { return 64 << 20, "test" }
+	if got := heavyBound(); got != 0 {
+		t.Fatalf("bound %d MiB, want 0: a group of 64 MiB can afford the host nothing", got)
 	}
 }
